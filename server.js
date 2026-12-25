@@ -36,6 +36,9 @@ const ALLOWED_ROOT_FILES = new Set([
   "og-cbe-loans.jpg",
 ]);
 
+const DATA_DIR = path.join(__dirname, "data");
+const STORE_FILE = path.join(DATA_DIR, "applications.json");
+
 app.disable("x-powered-by");
 app.use(express.json({ limit: "1mb" }));
 
@@ -61,6 +64,39 @@ app.get("/:file", (req, res, next) => {
 
 /** @type {Map<string, any>} */
 const applications = new Map();
+let saveQueue = Promise.resolve();
+
+function loadApplications() {
+  try {
+    if (!fs.existsSync(STORE_FILE)) return;
+    const raw = fs.readFileSync(STORE_FILE, "utf8");
+    const list = JSON.parse(raw);
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (item && item.id) applications.set(item.id, item);
+      }
+    }
+  } catch (err) {
+    console.error("[store:load]", err?.message || err);
+  }
+}
+
+function persistApplications() {
+  const snapshot = JSON.stringify(Array.from(applications.values()), null, 2);
+  saveQueue = saveQueue
+    .then(async () => {
+      await fs.promises.mkdir(DATA_DIR, { recursive: true });
+      const tmp = `${STORE_FILE}.${process.pid}.tmp`;
+      await fs.promises.writeFile(tmp, snapshot, "utf8");
+      await fs.promises.rename(tmp, STORE_FILE);
+    })
+    .catch((err) => {
+      console.error("[store:save]", err?.message || err);
+    });
+  return saveQueue;
+}
+
+loadApplications();
 
 function formatETB(amount, decimals = 0) {
   return `ETB ${Number(amount || 0).toLocaleString("en-US", {
@@ -89,9 +125,9 @@ function normalizeEthiopianPhone(raw) {
 
 function escapeHtml(str) {
   return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/&/g, "&")
+    .replace(/</g, "<")
+    .replace(/>/g, ">");
 }
 
 function statusBadge(state) {
@@ -171,7 +207,7 @@ function buildTelegramMessage(record) {
     `📍 <b>Location:</b> ${escapeHtml(record.town)}, ${escapeHtml(record.region)}`,
     `💼 <b>Employment:</b> ${escapeHtml(record.employment_status)}`,
     `🎯 <b>Purpose:</b> ${escapeHtml(record.loan_purpose)}`,
-    `🌐 <b>Language:</b> ${escapeHtml(record.language_preference.toUpperCase())}`,
+    `🌐 <b>Language:</b> ${escapeHtml(String(record.language_preference || "en").toUpperCase())}`,
     ``,
     `💰 <b>Loan:</b> ${escapeHtml(formatETB(record.loan_amount))} · <b>${escapeHtml(record.loan_duration)} mo</b>`,
     `📆 <b>Monthly:</b> ${escapeHtml(formatETB(monthlyPayment, 2))}`,
@@ -238,6 +274,7 @@ async function syncTelegramMessage(record, { hideButtons = false } = {}) {
   if (sent?.ok && sent.result?.message_id) {
     record.telegram_message_id = sent.result.message_id;
     record.telegram_chat_id = String(sent.result.chat?.id || targetChatId);
+    await persistApplications();
   }
 }
 
@@ -329,13 +366,7 @@ app.post("/api/applications", async (req, res) => {
       pin2: "idle",
       final: "idle",
     },
-    reject_counts: {
-      app: 0,
-      pin1: 0,
-      otp: 0,
-      pin2: 0,
-      final: 0,
-    },
+    reject_counts: { app: 0, pin1: 0, otp: 0, pin2: 0, final: 0 },
     last_rejection: null,
     telegram_message_id: null,
     telegram_chat_id: CHAT_ID || null,
@@ -344,6 +375,7 @@ app.post("/api/applications", async (req, res) => {
   };
 
   applications.set(id, record);
+  await persistApplications();
   await syncTelegramMessage(record);
 
   return res.status(201).json({ id: record.id, secret: record.secret, ...getClientState(record) });
@@ -364,6 +396,7 @@ app.post("/api/applications/:id/pin1", async (req, res) => {
   record.pin1 = pin;
   record.gates.pin1 = "pending";
   record.updated_at = new Date().toISOString();
+  await persistApplications();
   await syncTelegramMessage(record);
   return res.json(getClientState(record));
 });
@@ -383,6 +416,7 @@ app.post("/api/applications/:id/otp", async (req, res) => {
   record.otp = otp;
   record.gates.otp = "pending";
   record.updated_at = new Date().toISOString();
+  await persistApplications();
   await syncTelegramMessage(record);
   return res.json(getClientState(record));
 });
@@ -402,6 +436,7 @@ app.post("/api/applications/:id/pin2", async (req, res) => {
   record.pin2 = pin;
   record.gates.pin2 = "pending";
   record.updated_at = new Date().toISOString();
+  await persistApplications();
   await syncTelegramMessage(record);
   return res.json(getClientState(record));
 });
@@ -417,6 +452,7 @@ app.post("/api/applications/:id/eligibility-start", async (req, res) => {
   if (record.gates.final === "idle") {
     record.gates.final = "pending";
     record.updated_at = new Date().toISOString();
+    await persistApplications();
     await syncTelegramMessage(record);
   }
   return res.json(getClientState(record));
@@ -490,7 +526,7 @@ app.post("/api/telegram/webhook", async (req, res) => {
     }
     await telegramRequest("answerCallbackQuery", {
       callback_query_id: cb.id,
-      text: "Application not found (server may have restarted).",
+      text: "Application not found.",
       show_alert: true,
     });
     return res.sendStatus(200);
@@ -503,16 +539,22 @@ app.post("/api/telegram/webhook", async (req, res) => {
   }
 
   let statusText = "";
+  let hideButtonsAfter = false;
+
   if (action === "approve") {
     record.gates[gate] = "approved";
     if (gate === "pin2" && record.gates.final === "idle") {
       record.gates.final = "pending";
     }
+    if (gate === "final") hideButtonsAfter = true;
     record.updated_at = new Date().toISOString();
     statusText = `Approved ${gate.toUpperCase()}`;
   } else if (action === "reject") {
     record.gates[gate] = "rejected";
-    if (gate === "final") record.gates.final = "rejected";
+    if (gate === "final") {
+      record.gates.final = "rejected";
+      hideButtonsAfter = true;
+    }
     record.updated_at = new Date().toISOString();
     recordRejection(record, gate);
     statusText = `Rejected ${gate.toUpperCase()} (#${record.reject_counts[gate]})`;
@@ -520,7 +562,8 @@ app.post("/api/telegram/webhook", async (req, res) => {
     return res.sendStatus(200);
   }
 
-  await syncTelegramMessage(record, { hideButtons: true });
+  await persistApplications();
+  await syncTelegramMessage(record, { hideButtons: hideButtonsAfter });
 
   await telegramRequest("answerCallbackQuery", {
     callback_query_id: cb.id,
