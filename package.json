@@ -1,12 +1,16 @@
 {
-  "name": "cbe-loans-credit",
-  "version": "2.2.0",
-  "private": true,
-  "type": "module",
+  "name": "cbebirr-loans",
+  "version": "1.0.0",
+  "description": "CBEBIRR LOANS digital application portal with Telegram Bot admin approval workflow",
+  "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "dev": "node server.js"
   },
   "dependencies": {
-    "express": "^5.1.0"
+    "axios": "^1.7.7",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.1"
   }
 }
